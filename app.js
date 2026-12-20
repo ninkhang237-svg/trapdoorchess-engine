@@ -825,12 +825,34 @@ async function loadNet() {
   return out;
 }
 
+// In-app browsers (Messenger, Zalo, Facebook...) cannot run the engine: tell the person how to leave them.
+function showOpenInBrowser() {
+  const ua = navigator.userAgent || '';
+  const inApp = /FBAN|FBAV|FB_IAB|Messenger|Instagram|Zalo|Line\/|; wv\)/i.test(ua);
+  const android = /Android/i.test(ua);
+  const box = $('#loading');
+  box.textContent = '';
+  const mk = (tag, txt, css) => { const e = document.createElement(tag); if (txt) e.textContent = txt; if (css) e.style.cssText = css; box.appendChild(e); return e; };
+  mk('div', inApp ? 'Trình duyệt trong ứng dụng này không chạy được engine.' : 'Trình duyệt này chưa chạy được engine.', 'font-size:1.15rem;font-weight:700');
+  mk('div', 'Hãy mở trang bằng Chrome hoặc Safari: bấm dấu ⋯ (hoặc biểu tượng la bàn) ở góc màn hình, chọn "Mở bằng trình duyệt" (Open in browser / Open in Safari). Hoặc bấm nút bên dưới.', 'max-width:420px;line-height:1.5');
+  if (android) {
+    const a = mk('a', 'Mở bằng Chrome', 'background:#2f5d9e;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600');
+    a.href = 'intent://' + location.host + location.pathname + location.search + '#Intent;scheme=https;package=com.android.chrome;end';
+  }
+  const bt = mk('button', 'Sao chép link', 'font:inherit;padding:10px 18px;border-radius:8px;border:0;background:#fff;color:#1f2430;font-weight:600');
+  bt.onclick = async () => {
+    try { await navigator.clipboard.writeText(location.href); bt.textContent = 'Đã sao chép. Hãy dán vào Chrome hoặc Safari.'; }
+    catch (e) { window.prompt('Sao chép link này rồi dán vào Chrome hoặc Safari:', location.href); }
+  };
+  $('#status').textContent = 'Cần mở bằng Chrome hoặc Safari.';
+}
+
 async function boot() {
   try {
     if (!window.crossOriginIsolated) {
       setLoading('Đang bật chế độ cần thiết cho đa luồng… nếu trang không tự tải lại, hãy tải lại thủ công.', null);
       await new Promise((r) => setTimeout(r, 2500));
-      if (!window.crossOriginIsolated) throw new Error('Trình duyệt chưa bật cross-origin isolation (cần https và service worker). Hãy mở trang qua https.');
+      if (!window.crossOriginIsolated) { showOpenInBrowser(); return; }
     }
     if (typeof TrapDoorEngine === 'undefined') throw new Error('Không tìm thấy file engine.');
     setLoading('Đang khởi động engine…', null);
@@ -858,6 +880,15 @@ async function boot() {
     setLoading('Lỗi: ' + (err && err.message ? err.message : err), 0);
     $('#loadbar').style.display = 'none';
     $('#status').textContent = 'Không khởi động được engine.';
+    if (err && err.noIso) {
+      const bt = document.createElement('button');
+      bt.textContent = 'Sao chép link trang';
+      bt.onclick = async () => {
+        try { await navigator.clipboard.writeText(location.href); bt.textContent = 'Đã sao chép! Hãy dán vào Safari/Chrome'; }
+        catch (e2) { window.prompt('Sao chép link này rồi dán vào Safari/Chrome:', location.href); }
+      };
+      $('#loading').appendChild(bt);
+    }
   }
 }
 
