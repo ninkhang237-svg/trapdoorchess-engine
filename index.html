@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trap Door Chess</title>
+<script src="coi-serviceworker.js"></script>
+<style>
+:root {
+  --bg: #f4f1ea; --panel: #ffffff; --ink: #1f2430; --muted: #6a7180; --line: #d9d4c7;
+  --light: #ebe3cf; --dark: #b4a07a; --sel: #f2c14e; --move: #4e9f6b; --danger: #c8443a;
+  --void: #20232b; --accent: #2f5d9e;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171c; --panel: #1f232b; --ink: #e8e6e1; --muted: #9aa1b0; --line: #333946;
+    --light: #cfc6ad; --dark: #8a7a58; --void: #0b0c0f; --accent: #6ea0e6;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { padding: 14px 16px 0; max-width: 1040px; margin: 0 auto; }
+h1 { font-size: 1.35rem; margin: 0 0 2px; }
+header p { margin: 0; color: var(--muted); font-size: .92rem; }
+main { max-width: 1040px; margin: 0 auto; padding: 12px 16px 40px;
+  display: grid; grid-template-columns: minmax(0, 560px) minmax(260px, 1fr); gap: 18px; align-items: start; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+
+#boardwrap { position: relative; }
+#board { display: grid; grid-template-columns: repeat(8, 1fr); width: 100%; aspect-ratio: 1;
+  border: 2px solid var(--line); border-radius: 6px; overflow: hidden; user-select: none; }
+.sq { position: relative; display: flex; align-items: center; justify-content: center;
+  font-size: clamp(28px, 8vw, 54px); line-height: 1; cursor: default; }
+.sq.l { background: var(--light); } .sq.d { background: var(--dark); }
+.sq .coord { position: absolute; font-size: 10px; opacity: .55; color: #000; pointer-events: none; }
+.sq .coord.f { right: 3px; bottom: 1px; } .sq .coord.r { left: 3px; top: 1px; }
+.sq.sel { outline: 3px solid var(--sel); outline-offset: -3px; }
+.sq.last { box-shadow: inset 0 0 0 100px rgba(242, 193, 78, .35); }
+.sq.hint::after { content: ""; position: absolute; width: 28%; height: 28%; border-radius: 50%;
+  background: var(--move); opacity: .75; }
+.sq.hint.cap::after { width: 86%; height: 86%; background: transparent; border: 4px solid var(--move); }
+.sq.mine { cursor: pointer; }
+.sq.check { box-shadow: inset 0 0 0 100px rgba(200, 68, 58, .45); }
+.piece { z-index: 1; }
+.w { color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000; }
+.b { color: #111; text-shadow: 0 0 1px #fff; }
+.sq.rim.warn { box-shadow: inset 0 0 0 100px rgba(200, 68, 58, .28); }
+.sq.rim.warn .piece { animation: shake .35s infinite alternate; }
+.sq.gone { background: var(--void); }
+.sq.gone::before { content: ""; position: absolute; inset: 0; opacity: .5;
+  background: repeating-linear-gradient(45deg, transparent 0 7px, rgba(255,255,255,.06) 7px 8px); }
+.sq.gone .piece { color: var(--danger); text-shadow: none; }
+.sq.gone .piece.fell { animation: fall 1s ease-in forwards; }
+@keyframes shake { from { transform: translateX(-2px); } to { transform: translateX(2px); } }
+@keyframes fall { 0% { transform: scale(1); opacity: 1; } 100% { transform: translateY(40px) scale(.2); opacity: .0; } }
+@keyframes drop { 0% { background: var(--dark); } 100% { background: var(--void); } }
+.sq.gone.justdropped { animation: drop .9s ease-in; }
+
+#status { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--panel);
+  border: 1px solid var(--line); min-height: 3.2em; }
+#status.over { border-color: var(--danger); font-weight: 600; }
+#countdown { margin-top: 6px; font-size: .9rem; color: var(--muted); }
+#countdown b { color: var(--danger); }
+
+aside { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.tabs button { flex: 1; }
+button, select, input[type=text] { font: inherit; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.row label { color: var(--muted); font-size: .9rem; }
+#fen { flex: 1; min-width: 0; }
+#lines div { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; padding: 4px 0;
+  border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#lines .ev { display: inline-block; min-width: 3.6em; font-weight: 700; }
+#moves { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; color: var(--muted);
+  max-height: 120px; overflow: auto; overflow-wrap: anywhere; }
+#evalbar { height: 10px; border-radius: 5px; background: #222; overflow: hidden; margin: 8px 0; border: 1px solid var(--line); }
+#evalfill { height: 100%; width: 50%; background: #f1f1f1; transition: width .25s; }
+#loading { position: fixed; inset: 0; background: rgba(0,0,0,.72); color: #fff; display: flex;
+  flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 10; text-align: center; padding: 20px; }
+#loading progress { width: min(320px, 80vw); }
+#promo { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.45); z-index: 5; border-radius: 6px; }
+#promo.show { display: flex; }
+#promo .box { background: var(--panel); padding: 10px; border-radius: 10px; display: flex; gap: 8px; }
+#promo button { font-size: 2.2rem; line-height: 1; padding: 6px 12px; }
+.rules { margin-top: 14px; color: var(--muted); font-size: .88rem; }
+.rules summary { cursor: pointer; }
+footer { max-width: 1040px; margin: 0 auto; padding: 0 16px 30px; color: var(--muted); font-size: .82rem; }
+footer a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Trap Door Chess</h1>
+  <p>Engine dựa trên Stockfish 16, chạy ngay trong trình duyệt của bạn.</p>
+</header>
+
+<main>
+  <section>
+    <div id="boardwrap">
+      <div id="board" aria-label="Bàn cờ"></div>
+      <div id="promo"><div class="box" id="promobox"></div></div>
+    </div>
+    <div id="status">Đang tải engine…</div>
+    <div id="countdown"></div>
+    <div id="evalbar" title="Đánh giá (trắng ở trên thanh sáng)"><div id="evalfill"></div></div>
+  </section>
+
+  <aside>
+    <div class="tabs">
+      <button id="tabPlay" class="on">Chơi với máy</button>
+      <button id="tabAnalyze">Phân tích</button>
+    </div>
+
+    <div id="playPanel">
+      <div class="row">
+        <label for="side">Bạn cầm</label>
+        <select id="side"><option value="w">Trắng</option><option value="b">Đen</option></select>
+        <label for="level">Mức</label>
+        <select id="level">
+          <option value="3,200">Dễ</option>
+          <option value="10,500">Vừa</option>
+          <option value="20,1500" selected>Khó</option>
+          <option value="20,4000">Rất khó</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="analyzePanel" hidden>
+      <div class="row">
+        <label for="multipv">Số nước gợi ý</label>
+        <select id="multipv"><option>1</option><option selected>3</option><option>5</option></select>
+        <button id="anaToggle">Dừng phân tích</button>
+      </div>
+      <div id="lines"></div>
+    </div>
+
+    <div class="row">
+      <button id="newBtn">Ván mới</button>
+      <button id="undoBtn">Đi lại</button>
+      <button id="flipBtn">Lật bàn</button>
+    </div>
+    <div class="row">
+      <input id="fen" type="text" placeholder="Dán FEN để tải vị trí" spellcheck="false">
+      <button id="fenBtn">Tải</button>
+    </div>
+    <div id="moves"></div>
+
+    <details class="rules">
+      <summary>Luật Trap Door Chess được cài trong engine này</summary>
+      <ul>
+        <li>Cờ vua bình thường đến hết nước thứ 12 của Đen.</li>
+        <li>Sau đó vòng ngoài của bàn (cột a, h, hàng 1, 8) rơi: quân nào đứng ở đó biến mất.</li>
+        <li>Vua đứng ở vòng ngoài khi nó rơi thì thua. Cả hai vua cùng rơi thì hòa.</li>
+        <li>Nước thứ 12 của Đen mà chiếu hết hoặc bí thì ván kết thúc trước khi vòng rơi.</li>
+        <li>Nhập thành mất hết. Bắt tốt qua đường chỉ còn nếu ô đích còn trên bàn.</li>
+        <li>Bàn còn 6x6, tốt phong cấp ở hàng 7/2 (hàng sát vòng đã rơi).</li>
+        <li>Chưa tự phát hiện hòa do lặp thế hay luật 50 nước.</li>
+      </ul>
+    </details>
+  </aside>
+</main>
+
+<footer>
+  Phần mềm tự do theo giấy phép GNU GPLv3, dựa trên
+  <a href="https://github.com/official-stockfish/Stockfish">Stockfish</a> 16.
+  Mã nguồn đã sửa: <a href="source/trapdoor.patch">trapdoor.patch</a> · Giấy phép: <a href="source/COPYING.txt">COPYING.txt</a>.
+</footer>
+
+<div id="loading"><div id="loadmsg">Đang khởi động…</div><progress id="loadbar" max="1" value="0"></progress></div>
+
+<script src="engine/stockfish-trapdoor.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
