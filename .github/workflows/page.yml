@@ -20,6 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Put files in the expected folders
+        run: |
+          mkdir -p site tools
+          mv -n app.js index.html coi-serviceworker.js site/ || true
+          mv -n build_wasm.sh tools/ || true
+          ls -R site tools
+
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 3.1.74
