@@ -1,0 +1,56 @@
+name: Build and publish Trap Door Chess
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.74
+          actions-cache-folder: emsdk-cache
+
+      - name: Build the engine (WebAssembly)
+        run: bash tools/build_wasm.sh
+
+      - name: Download the NNUE network and check it
+        run: |
+          curl -fL --retry 3 -o site/nn-5af11540bbfe.nnue https://tests.stockfishchess.org/api/nn/nn-5af11540bbfe.nnue
+          sha256sum site/nn-5af11540bbfe.nnue | cut -c1-12 | grep -x 5af11540bbfe
+
+      - name: Add source code and license (GPLv3 requires them next to the binary)
+        run: |
+          mkdir -p site/source
+          cp trapdoor.patch site/source/
+          curl -fL -o site/source/COPYING.txt https://raw.githubusercontent.com/official-stockfish/Stockfish/sf_16/Copying.txt
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
