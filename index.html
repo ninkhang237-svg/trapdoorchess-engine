@@ -28,10 +28,12 @@ main { max-width: 1040px; margin: 0 auto; padding: 12px 16px 40px;
 @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
 
 #boardwrap { position: relative; }
-#board { display: grid; grid-template-columns: repeat(8, 1fr); width: 100%; aspect-ratio: 1;
+#board { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); grid-template-rows: repeat(8, minmax(0, 1fr));
+  container-type: inline-size; width: 100%; aspect-ratio: 1;
   border: 2px solid var(--line); border-radius: 6px; overflow: hidden; user-select: none; }
 .sq { position: relative; display: flex; align-items: center; justify-content: center;
-  font-size: clamp(28px, 8vw, 54px); line-height: 1; cursor: default; }
+  min-width: 0; min-height: 0; overflow: hidden;
+  font-size: clamp(28px, 8vw, 54px); font-size: 9.6cqw; line-height: 1; cursor: default; }
 .sq.l { background: var(--light); } .sq.d { background: var(--dark); }
 .sq .coord { position: absolute; font-size: 10px; opacity: .55; color: #000; pointer-events: none; }
 .sq .coord.f { right: 3px; bottom: 1px; } .sq .coord.r { left: 3px; top: 1px; }
@@ -42,7 +44,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 12px 16px 40px;
 .sq.hint.cap::after { width: 86%; height: 86%; background: transparent; border: 4px solid var(--move); }
 .sq.mine { cursor: pointer; }
 .sq.check { box-shadow: inset 0 0 0 100px rgba(200, 68, 58, .45); }
-.piece { z-index: 1; }
+.piece { z-index: 1; display: block; line-height: 1; }
 .w { color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000; }
 .b { color: #111; text-shadow: 0 0 1px #fff; }
 .sq.rim.warn { box-shadow: inset 0 0 0 100px rgba(200, 68, 58, .28); }
@@ -78,10 +80,23 @@ button.on { background: var(--accent); color: #fff; border-color: var(--accent);
 #lines div { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; padding: 4px 0;
   border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #lines .ev { display: inline-block; min-width: 3.6em; font-weight: 700; }
+#moves .mv { display: inline-block; margin: 0 1.1em 2px 0; white-space: nowrap; }
+#moves .mv b { font-weight: 600; color: var(--ink); }
 #moves { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; color: var(--muted);
   max-height: 120px; overflow: auto; overflow-wrap: anywhere; }
-#evalbar { height: 10px; border-radius: 5px; background: #222; overflow: hidden; margin: 8px 0; border: 1px solid var(--line); }
-#evalfill { height: 100%; width: 50%; background: #f1f1f1; transition: width .25s; }
+#boardrow { display: flex; gap: 8px; align-items: stretch; }
+#boardrow #boardwrap { flex: 1; min-width: 0; }
+#evalv { position: relative; width: 30px; flex: none; background: #262626; border: 2px solid var(--line);
+  border-radius: 6px; overflow: hidden; }
+#evalv[hidden] { display: none; }
+#evalvfill { position: absolute; left: 0; right: 0; bottom: 0; height: 50%; background: #f1f1f1; transition: height .3s; }
+#evalv.flip #evalvfill { top: 0; bottom: auto; }
+#evaltxt { position: absolute; left: 0; right: 0; text-align: center; z-index: 2; padding: 3px 0;
+  font: 700 10px/1.2 ui-monospace, Menlo, Consolas, monospace; }
+#evaltxt.top { top: 0; } #evaltxt.bottom { bottom: 0; }
+#evaltxt.dark { color: #222; } #evaltxt.light { color: #eee; }
+#arrows { position: absolute; left: 2px; top: 2px; width: calc(100% - 4px); height: calc(100% - 4px);
+  pointer-events: none; z-index: 3; }
 #loading { position: fixed; inset: 0; background: rgba(0,0,0,.72); color: #fff; display: flex;
   flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 10; text-align: center; padding: 20px; }
 #loading progress { width: min(320px, 80vw); }
@@ -104,13 +119,16 @@ footer a { color: var(--accent); }
 
 <main>
   <section>
-    <div id="boardwrap">
-      <div id="board" aria-label="Bàn cờ"></div>
-      <div id="promo"><div class="box" id="promobox"></div></div>
+    <div id="boardrow">
+      <div id="evalv" hidden title="Thanh đánh giá"><div id="evalvfill"></div><div id="evaltxt" class="bottom dark"></div></div>
+      <div id="boardwrap">
+        <div id="board" aria-label="Bàn cờ"></div>
+        <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+        <div id="promo"><div class="box" id="promobox"></div></div>
+      </div>
     </div>
     <div id="status">Đang tải engine…</div>
     <div id="countdown"></div>
-    <div id="evalbar" title="Đánh giá (trắng ở trên thanh sáng)"><div id="evalfill"></div></div>
   </section>
 
   <aside>
@@ -146,6 +164,7 @@ footer a { color: var(--accent); }
       <button id="newBtn">Ván mới</button>
       <button id="undoBtn">Đi lại</button>
       <button id="flipBtn">Lật bàn</button>
+      <button id="soundBtn" title="Bật/tắt âm thanh">🔊 Âm thanh</button>
     </div>
     <div class="row">
       <input id="fen" type="text" placeholder="Dán FEN để tải vị trí" spellcheck="false">
