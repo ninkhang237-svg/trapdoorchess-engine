@@ -1,0 +1,4 @@
+build/
+site/engine/
+site/nn-*.nnue
+site/source/

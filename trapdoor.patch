@@ -1,0 +1,888 @@
+diff --git a/src/bitboard.h b/src/bitboard.h
+index 42fd0e9..39a7e75 100644
+--- a/src/bitboard.h
++++ b/src/bitboard.h
+@@ -62,6 +62,10 @@ constexpr Bitboard Rank8BB = Rank1BB << (8 * 7);
+ 
+ constexpr Bitboard QueenSide   = FileABB | FileBBB | FileCBB | FileDBB;
+ constexpr Bitboard CenterFiles = FileCBB | FileDBB | FileEBB | FileFBB;
++// Trap Door Chess: the outer ring (a/h files, ranks 1/8) and the 6x6 board left behind
++constexpr Bitboard RimBB   = FileABB | FileHBB | Rank1BB | Rank8BB;
++constexpr Bitboard InnerBB = ~RimBB;
++
+ constexpr Bitboard KingSide    = FileEBB | FileFBB | FileGBB | FileHBB;
+ constexpr Bitboard Center      = (FileDBB | FileEBB) & (Rank4BB | Rank5BB);
+ 
+diff --git a/src/evaluate.cpp b/src/evaluate.cpp
+index 35d0542..d9adb6f 100644
+--- a/src/evaluate.cpp
++++ b/src/evaluate.cpp
+@@ -1075,6 +1075,9 @@ Value Eval::evaluate(const Position& pos) {
+       v = (nnue * (945 + npm) + optimism * (150 + npm)) / 1024;
+   }
+ 
++  // Trap Door Chess: pieces that cannot escape the outer ring in time are worth nothing
++  v += pos.trap_eval_adjust();
++
+   // Damp down the evaluation linearly when shuffling
+   v = v * (200 - pos.rule50_count()) / 214;
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index c40e0fa..82a49ce 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -46,8 +46,15 @@ int main(int argc, char* argv[]) {
+   Search::clear(); // After threads are up
+   Eval::NNUE::init();
+ 
++#ifdef __EMSCRIPTEN__
++  // Commands arrive from the web page through uci_command()
++  UCI::wasm_loop();
++  Threads.set(0);
++  return 0;
++#else
+   UCI::loop(argc, argv);
+ 
+   Threads.set(0);
+   return 0;
++#endif
+ }
+diff --git a/src/misc.cpp b/src/misc.cpp
+index bbfa406..088898c 100644
+--- a/src/misc.cpp
++++ b/src/misc.cpp
+@@ -154,7 +154,7 @@ public:
+ 
+ string engine_info(bool to_uci) {
+   stringstream ss;
+-  ss << "Stockfish " << version << setfill('0');
++  ss << "Stockfish TrapDoor " << version << setfill('0');
+ 
+   if constexpr (version == "dev")
+   {
+diff --git a/src/movegen.cpp b/src/movegen.cpp
+index 6b28a52..877dcc6 100644
+--- a/src/movegen.cpp
++++ b/src/movegen.cpp
+@@ -54,13 +54,15 @@ namespace {
+   ExtMove* generate_pawn_moves(const Position& pos, ExtMove* moveList, Bitboard target) {
+ 
+     constexpr Color     Them     = ~Us;
+-    constexpr Bitboard  TRank7BB = (Us == WHITE ? Rank7BB    : Rank2BB);
++    // Trap Door Chess: once the outer ring has dropped, pawns promote on the 7th/2nd rank
++    const     Bitboard  TRank7BB = pos.trap_dropped() ? (Us == WHITE ? Rank6BB : Rank3BB)
++                                                      : (Us == WHITE ? Rank7BB : Rank2BB);
+     constexpr Bitboard  TRank3BB = (Us == WHITE ? Rank3BB    : Rank6BB);
+     constexpr Direction Up       = pawn_push(Us);
+     constexpr Direction UpRight  = (Us == WHITE ? NORTH_EAST : SOUTH_WEST);
+     constexpr Direction UpLeft   = (Us == WHITE ? NORTH_WEST : SOUTH_EAST);
+ 
+-    const Bitboard emptySquares = ~pos.pieces();
++    const Bitboard emptySquares = ~pos.pieces() & pos.playable();
+     const Bitboard enemies      =  Type == EVASIONS ? pos.checkers()
+                                                     : pos.pieces(Them);
+ 
+@@ -203,6 +205,8 @@ namespace {
+                : Type == CAPTURES     ?  pos.pieces(~Us)
+                                       : ~pos.pieces(   ); // QUIETS || QUIET_CHECKS
+ 
++        target &= pos.playable(); // Trap Door Chess: the dropped ring is out of play
++
+         moveList = generate_pawn_moves<Us, Type>(pos, moveList, target);
+         moveList = generate_moves<Us, KNIGHT, Checks>(pos, moveList, target);
+         moveList = generate_moves<Us, BISHOP, Checks>(pos, moveList, target);
+@@ -212,7 +216,7 @@ namespace {
+ 
+     if (!Checks || pos.blockers_for_king(~Us) & ksq)
+     {
+-        Bitboard b = attacks_bb<KING>(ksq) & (Type == EVASIONS ? ~pos.pieces(Us) : target);
++        Bitboard b = attacks_bb<KING>(ksq) & (Type == EVASIONS ? ~pos.pieces(Us) & pos.playable() : target);
+         if (Checks)
+             b &= ~attacks_bb<QUEEN>(pos.square<KING>(~Us));
+ 
+@@ -264,6 +268,10 @@ template ExtMove* generate<NON_EVASIONS>(const Position&, ExtMove*);
+ template<>
+ ExtMove* generate<LEGAL>(const Position& pos, ExtMove* moveList) {
+ 
++  // Trap Door Chess: the game is over if a king fell down with the ring
++  if (pos.trap_loss())
++      return moveList;
++
+   Color us = pos.side_to_move();
+   Bitboard pinned = pos.blockers_for_king(us) & pos.pieces(us);
+   Square ksq = pos.square<KING>(us);
+diff --git a/src/nnue/features/half_ka_v2_hm.cpp b/src/nnue/features/half_ka_v2_hm.cpp
+index 19ebb15..b6d770b 100644
+--- a/src/nnue/features/half_ka_v2_hm.cpp
++++ b/src/nnue/features/half_ka_v2_hm.cpp
+@@ -78,7 +78,8 @@ namespace Stockfish::Eval::NNUE::Features {
+   }
+ 
+   bool HalfKAv2_hm::requires_refresh(const StateInfo* st, Color perspective) {
+-    return st->dirtyPiece.piece[0] == make_piece(perspective, KING);
++    return    st->dirtyPiece.piece[0] == make_piece(perspective, KING)
++           || st->dirtyPiece.full_refresh; // Trap Door Chess: the outer ring dropped
+   }
+ 
+ }  // namespace Stockfish::Eval::NNUE::Features
+diff --git a/src/position.cpp b/src/position.cpp
+index 2a9d798..2f0723d 100644
+--- a/src/position.cpp
++++ b/src/position.cpp
+@@ -43,10 +43,17 @@ namespace Zobrist {
+   Key enpassant[FILE_NB];
+   Key castling[CASTLING_RIGHT_NB];
+   Key side, noPawns;
++  Key trap[TrapDoorPly + 1];   // Trap Door Chess: ply counter before the drop, last one = already dropped
+ }
+ 
+ namespace {
+ 
++// Trap Door Chess: the moment of the drop depends on the ply counter, so positions
++// that differ only by it must not share a hash key (or the TT would mix them up).
++inline Key trap_key(int ply, bool dropped) {
++  return Zobrist::trap[dropped ? TrapDoorPly : std::min(ply, TrapDoorPly - 1)];
++}
++
+ constexpr std::string_view PieceToChar(" PNBRQK  pnbrqk");
+ 
+ constexpr Piece Pieces[] = { W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, W_KING,
+@@ -127,6 +134,9 @@ void Position::init() {
+   Zobrist::side = rng.rand<Key>();
+   Zobrist::noPawns = rng.rand<Key>();
+ 
++  for (int i = 0; i <= TrapDoorPly; ++i)
++      Zobrist::trap[i] = rng.rand<Key>();
++
+   // Prepare the cuckoo tables
+   std::memset(cuckoo, 0, sizeof(cuckoo));
+   std::memset(cuckooMove, 0, sizeof(cuckooMove));
+@@ -282,6 +292,22 @@ Position& Position::set(const string& fenStr, bool isChess960, StateInfo* si, Th
+ 
+   chess960 = isChess960;
+   thisThread = th;
++
++  // Trap Door Chess: a position past Black's 12th move is already on the 6x6 board.
++  // Be forgiving with GUIs that do not know the variant and sweep the ring clean.
++  st->trapDropped = gamePly >= TrapDoorPly;
++  if (st->trapDropped)
++  {
++      Bitboard rim = pieces() & RimBB & ~pieces(KING);
++      while (rim)
++          remove_piece(pop_lsb(rim));
++
++      st->castlingRights = 0;
++
++      if (st->epSquare != SQ_NONE && !(InnerBB & st->epSquare))
++          st->epSquare = SQ_NONE;
++  }
++
+   set_state();
+ 
+   assert(pos_is_ok());
+@@ -362,6 +388,14 @@ void Position::set_state() const {
+       st->key ^= Zobrist::side;
+ 
+   st->key ^= Zobrist::castling[st->castlingRights];
++  st->key ^= trap_key(gamePly, st->trapDropped);
++
++  st->kingFell = 0;
++  st->trapDid  = false;
++  if (st->trapDropped)
++      for (Color c : { WHITE, BLACK })
++          if (RimBB & square<KING>(c))
++              st->kingFell |= 1 << c;
+ 
+   for (Piece pc : Pieces)
+       for (int cnt = 0; cnt < pieceCount[pc]; ++cnt)
+@@ -579,12 +613,16 @@ bool Position::pseudo_legal(const Move m) const {
+   if (pieces(us) & to)
+       return false;
+ 
++  // Trap Door Chess: squares of the dropped ring do not exist any more
++  if (!(playable() & to))
++      return false;
++
+   // Handle the special case of a pawn move
+   if (type_of(pc) == PAWN)
+   {
+       // We have already handled promotion moves, so destination
+-      // cannot be on the 8th/1st rank.
+-      if ((Rank8BB | Rank1BB) & to)
++      // cannot be on the promotion rank (8th/1st, or 7th/2nd once the ring dropped).
++      if (promotion_ranks() & to)
+           return false;
+ 
+       if (   !(pawn_attacks_bb(us, from) & pieces(~us) & to) // Not a capture
+@@ -694,9 +732,13 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
+   newSt.previous = st;
+   st = &newSt;
+ 
++  st->kingFell = 0;
++  st->trapDid  = false;
++
+   // Increment ply counters. In particular, rule50 will be reset to zero later on
+   // in case of a capture or a pawn move.
+   ++gamePly;
++  k ^= trap_key(gamePly - 1, st->trapDropped) ^ trap_key(gamePly, st->trapDropped);
+   ++st->rule50;
+   ++st->pliesFromNull;
+ 
+@@ -705,6 +747,7 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
+   st->accumulator.computed[BLACK] = false;
+   auto& dp = st->dirtyPiece;
+   dp.dirty_num = 1;
++  dp.full_refresh = false;
+ 
+   Color us = sideToMove;
+   Color them = ~us;
+@@ -819,7 +862,7 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
+       {
+           Piece promotion = make_piece(us, promotion_type(m));
+ 
+-          assert(relative_rank(us, to) == RANK_8);
++          assert(promotion_ranks() & to);
+           assert(type_of(promotion) >= KNIGHT && type_of(promotion) <= QUEEN);
+ 
+           remove_piece(to);
+@@ -866,6 +909,10 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
+   // Update king attacks used for fast check detection
+   set_check_info();
+ 
++  // Trap Door Chess: after Black's 12th move the outer ring drops
++  if (!st->trapDropped && gamePly >= TrapDoorPly)
++      apply_trap_drop();
++
+   // Calculate the repetition info. It is the ply distance from the previous
+   // occurrence of the same position, negative in the 3-fold case, or zero
+   // if the position was not repeated.
+@@ -898,6 +945,13 @@ void Position::undo_move(Move m) {
+ 
+   sideToMove = ~sideToMove;
+ 
++  // Trap Door Chess: put back the pieces that fell, before touching anything else
++  if (st->trapDid)
++      for (Piece p : { W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN,
++                       B_PAWN, B_KNIGHT, B_BISHOP, B_ROOK, B_QUEEN })
++          for (Bitboard b = st->trapRemoved[p]; b; )
++              put_piece(p, pop_lsb(b));
++
+   Color us = sideToMove;
+   Square from = from_sq(m);
+   Square to = to_sq(m);
+@@ -908,7 +962,7 @@ void Position::undo_move(Move m) {
+ 
+   if (type_of(m) == PROMOTION)
+   {
+-      assert(relative_rank(us, to) == RANK_8);
++      assert(st->previous->trapDropped ? bool(Rank7BB & to) || bool(Rank2BB & to) : bool(Rank8BB & to) || bool(Rank1BB & to));
+       assert(type_of(pc) == promotion_type(m));
+       assert(type_of(pc) >= KNIGHT && type_of(pc) <= QUEEN);
+ 
+@@ -984,6 +1038,140 @@ void Position::do_castling(Color us, Square from, Square& to, Square& rfrom, Squ
+ }
+ 
+ 
++/// Position::apply_trap_drop() is called by do_move() right after the move that
++/// reaches TrapDoorPly (Black's 12th move) was made. The outer ring of squares
++/// drops: every piece standing on it vanishes. Kings are not removed from the
++/// board but flagged in st->kingFell, so that the search can score the position
++/// as lost for the owner without having to deal with a missing king.
++///
++/// Checkmate or stalemate delivered by that very move ends the game before
++/// anything falls, so in that case the ring is left alone.
++
++void Position::apply_trap_drop() {
++
++  if (!MoveList<LEGAL>(*this).size())
++      return;
++
++  const Color us = ~sideToMove; // The side that just moved
++
++  st->trapDropped = true;
++  st->key ^= trap_key(gamePly, false) ^ trap_key(gamePly, true);
++
++  // Remove all the pieces (but kings) standing on the outer ring
++  st->trapDid = true;
++  for (Piece p : { W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN,
++                   B_PAWN, B_KNIGHT, B_BISHOP, B_ROOK, B_QUEEN })
++      st->trapRemoved[p] = 0;
++
++  for (Bitboard victims = pieces() & RimBB & ~pieces(KING); victims; )
++  {
++      Square s = pop_lsb(victims);
++      Piece pc = piece_on(s);
++
++      st->trapRemoved[pc] |= s;
++      remove_piece(s);
++
++      st->key ^= Zobrist::psq[pc][s];
++      st->materialKey ^= Zobrist::psq[pc][pieceCount[pc]];
++
++      if (type_of(pc) == PAWN)
++          st->pawnKey ^= Zobrist::psq[pc][s];
++      else
++          st->nonPawnMaterial[color_of(pc)] -= PieceValue[MG][pc];
++  }
++
++  // Castling is over: the rooks and the king start squares are on the ring
++  if (st->castlingRights)
++  {
++      st->key ^= Zobrist::castling[st->castlingRights];
++      st->castlingRights = 0;
++      st->key ^= Zobrist::castling[st->castlingRights];
++  }
++
++  // An en passant capture stays possible only if the target square survived
++  // and there is still a pawn that can make it
++  if (   st->epSquare != SQ_NONE
++      && (   !(InnerBB & st->epSquare)
++          || !(pawn_attacks_bb(us, st->epSquare) & pieces(sideToMove, PAWN))))
++  {
++      st->key ^= Zobrist::enpassant[file_of(st->epSquare)];
++      st->epSquare = SQ_NONE;
++  }
++
++  // A king left on the ring is lost
++  for (Color c : { WHITE, BLACK })
++      if (RimBB & square<KING>(c))
++          st->kingFell |= 1 << c;
++
++  // Everything that depended on the removed pieces has to be recomputed
++  st->checkersBB = attackers_to(square<KING>(sideToMove)) & pieces(us);
++  set_check_info();
++
++  // Many pieces changed at once: refresh the NNUE accumulators from scratch
++  st->dirtyPiece.full_refresh = true;
++}
++
++
++/// Position::trap_eval_adjust() corrects a static evaluation computed with the
++/// ring still in place, when the drop is only a few plies away: pieces that
++/// cannot get off the ring in the moves each side still has are worth nothing.
++/// The score is from the point of view of the side to move.
++
++Value Position::trap_eval_adjust() const {
++
++  if (st->trapDropped || gamePly < TrapDoorPly - 10)
++      return VALUE_ZERO;
++
++  const int plies = TrapDoorPly - gamePly; // plies left, the last one being Black's drop move
++  constexpr Value KingLost = Value(2000);
++
++  Value loss[COLOR_NB] = { VALUE_ZERO, VALUE_ZERO };
++
++  for (Color c : { WHITE, BLACK })
++  {
++      int moves = (c == sideToMove) ? (plies + 1) / 2 : plies / 2;
++
++      // A king still on the ring needs a move to step inside
++      if (RimBB & square<KING>(c))
++      {
++          if (moves < 1)
++              loss[c] += KingLost;
++          else
++              --moves;
++      }
++
++      // Pieces on the ring: (value, number of moves needed to get inside)
++      struct Item { Value v; int cost; } items[16];
++      int n = 0;
++
++      for (Bitboard b = pieces(c) & RimBB & ~pieces(KING); b; )
++      {
++          Square s = pop_lsb(b);
++          Piece pc = piece_on(s);
++          int cost;
++
++          if (type_of(pc) == PAWN)
++              cost = (pawn_attacks_bb(c, s) & pieces(~c) & InnerBB) ? 1 : 99;
++          else
++              cost = (attacks_bb(type_of(pc), s, pieces()) & InnerBB & ~pieces(c)) ? 1 : 2;
++
++          items[n++] = { PieceValue[MG][pc], cost };
++      }
++
++      // Save the most valuable pieces first
++      std::sort(items, items + n, [](const Item& a, const Item& b) { return a.v > b.v; });
++
++      for (int i = 0; i < n; ++i)
++          if (items[i].cost <= moves)
++              moves -= items[i].cost;
++          else
++              loss[c] += items[i].v;
++  }
++
++  return loss[~sideToMove] - loss[sideToMove];
++}
++
++
+ /// Position::do_null_move() is used to do a "null move": it flips
+ /// the side to move without executing any move on the board.
+ 
+@@ -998,6 +1186,7 @@ void Position::do_null_move(StateInfo& newSt) {
+   st = &newSt;
+ 
+   st->dirtyPiece.dirty_num = 0;
++  st->dirtyPiece.full_refresh = false;
+   st->dirtyPiece.piece[0] = NO_PIECE; // Avoid checks in UpdateAccumulator()
+   st->accumulator.computed[WHITE] = false;
+   st->accumulator.computed[BLACK] = false;
+diff --git a/src/position.h b/src/position.h
+index 2e6014d..d156554 100644
+--- a/src/position.h
++++ b/src/position.h
+@@ -47,6 +47,7 @@ struct StateInfo {
+   int    rule50;
+   int    pliesFromNull;
+   Square epSquare;
++  bool   trapDropped;   // Trap Door Chess: the outer ring has already dropped
+ 
+   // Not copied when making a move (will be recomputed anyhow)
+   Key        key;
+@@ -57,10 +58,15 @@ struct StateInfo {
+   Bitboard   checkSquares[PIECE_TYPE_NB];
+   Piece      capturedPiece;
+   int        repetition;
++  int        kingFell;      // Trap Door Chess: bitmask (1 << color) of kings that fell with the ring
+ 
+   // Used by NNUE
+   Eval::NNUE::Accumulator accumulator;
+   DirtyPiece dirtyPiece;
++
++  // Trap Door Chess: pieces removed by the drop, needed by undo_move()
++  bool       trapDid;
++  Bitboard   trapRemoved[PIECE_NB];
+ };
+ 
+ 
+@@ -158,6 +164,13 @@ public:
+   bool is_chess960() const;
+   Thread* this_thread() const;
+   bool is_draw(int ply) const;
++
++  // Trap Door Chess
++  bool trap_dropped() const;
++  int  trap_loss() const;            // bitmask (1 << color) of the kings that fell, 0 if none
++  Bitboard playable() const;         // squares that still exist on the board
++  Bitboard promotion_ranks() const;  // ranks on which a pawn promotes at the moment
++  Value trap_eval_adjust() const;    // static correction near the drop, from the side to move's view
+   bool has_game_cycle(int ply) const;
+   bool has_repeated() const;
+   int rule50_count() const;
+@@ -188,6 +201,7 @@ private:
+   void do_castling(Color us, Square from, Square& to, Square& rfrom, Square& rto);
+   template<bool AfterMove>
+   Key adjust_key50(Key k) const;
++  void apply_trap_drop();
+ 
+   // Data members
+   Piece board[SQUARE_NB];
+@@ -366,6 +380,22 @@ inline int Position::game_ply() const {
+   return gamePly;
+ }
+ 
++inline bool Position::trap_dropped() const {
++  return st->trapDropped;
++}
++
++inline int Position::trap_loss() const {
++  return st->kingFell;
++}
++
++inline Bitboard Position::playable() const {
++  return st->trapDropped ? InnerBB : ~Bitboard(0);
++}
++
++inline Bitboard Position::promotion_ranks() const {
++  return st->trapDropped ? (Rank7BB | Rank2BB) : (Rank8BB | Rank1BB);
++}
++
+ inline int Position::rule50_count() const {
+   return st->rule50;
+ }
+diff --git a/src/search.cpp b/src/search.cpp
+index 740ad71..74108f5 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -118,6 +118,20 @@ namespace {
+   template <NodeType nodeType>
+   Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth = 0);
+ 
++  // Trap Door Chess: score of a position in which a king fell down with the outer ring,
++  // from the point of view of the side to move. If both kings fell it is a draw.
++  Value trap_loss_value(const Position& pos, int ply) {
++    int fell = pos.trap_loss();
++    if (fell == 3)
++    {
++        int rule = int(Options["TrapDoorBothKings"]);
++        if (rule == 0)
++            return VALUE_DRAW;
++        fell = rule; // 1 = White loses, 2 = Black loses
++    }
++    return (fell >> pos.side_to_move()) & 1 ? mated_in(ply) : mate_in(ply);
++  }
++
+   Value value_to_tt(Value v, int ply);
+   Value value_from_tt(Value v, int ply, int r50c);
+   void update_pv(Move* pv, Move move, const Move* childPv);
+@@ -576,6 +590,10 @@ namespace {
+             return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos)
+                                                         : value_draw(pos.this_thread());
+ 
++        // Trap Door Chess: a king fell down with the ring, the game is over
++        if (pos.trap_loss())
++            return trap_loss_value(pos, ss->ply);
++
+         // Step 3. Mate distance pruning. Even if we mate at the next move our score
+         // would be at best mate_in(ss->ply+1), but if alpha is already bigger because
+         // a shorter mate was found upward in the tree then there is no need to search
+@@ -782,6 +800,8 @@ namespace {
+         &&  ss->staticEval >= beta - 21 * depth - improvement / 13 + 258
+         && !excludedMove
+         &&  pos.non_pawn_material(us)
++        // Trap Door Chess: passing is meaningless just before the ring drops
++        && (pos.trap_dropped() || pos.game_ply() < TrapDoorPly - 8)
+         && (ss->ply >= thisThread->nmpMinPly))
+     {
+         assert(eval - beta >= 0);
+@@ -1438,6 +1458,10 @@ moves_loop: // When in check, search starts here
+         || ss->ply >= MAX_PLY)
+         return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : VALUE_DRAW;
+ 
++    // Trap Door Chess: a king fell down with the ring, the game is over
++    if (pos.trap_loss())
++        return trap_loss_value(pos, ss->ply);
++
+     assert(0 <= ss->ply && ss->ply < MAX_PLY);
+ 
+     // Decide whether or not to include checks: this fixes also the type of
+diff --git a/src/types.h b/src/types.h
+index 06b0a05..3aa860f 100644
+--- a/src/types.h
++++ b/src/types.h
+@@ -109,6 +109,10 @@ using Bitboard = uint64_t;
+ constexpr int MAX_MOVES = 256;
+ constexpr int MAX_PLY   = 246;
+ 
++// Trap Door Chess: the outer ring of the board drops after Black's 12th move,
++// i.e. as soon as the game ply counter (half-moves played) reaches 24.
++constexpr int TrapDoorPly = 24;
++
+ /// A move needs 16 bits to be stored
+ ///
+ /// bit  0- 5: destination square (from 0 to 63)
+@@ -271,6 +275,10 @@ struct DirtyPiece {
+   // Number of changed pieces
+   int dirty_num;
+ 
++  // Trap Door Chess: set when many pieces vanished at once (the outer ring
++  // dropped), which forces a full NNUE accumulator refresh for both sides.
++  bool full_refresh;
++
+   // Max 3 pieces can change in one move. A promotion with capture moves
+   // both the pawn and the captured piece to SQ_NONE and the piece promoted
+   // to from SQ_NONE to the capture square.
+diff --git a/src/uci.cpp b/src/uci.cpp
+index ed16f24..27e681f 100644
+--- a/src/uci.cpp
++++ b/src/uci.cpp
+@@ -232,6 +232,163 @@ namespace {
+ /// like running 'bench', the function returns immediately after the command is executed.
+ /// In addition to the UCI ones, some additional debug commands are also supported.
+ 
++
++namespace {
++
++  // Debug command used to validate the incremental updates of Position (keys, material,
++  // castling, en passant, checkers ...) against a position rebuilt from its FEN string,
++  // in particular around the Trap Door Chess drop. Usage: keycheck <depth>
++  uint64_t keycheck(Position& pos, int depth, uint64_t& errors) {
++
++    static uint64_t counter = 0;
++    uint64_t nodes = 0;
++    for (const auto& m : MoveList<LEGAL>(pos))
++    {
++        StateInfo st;
++        pos.do_move(m, st);
++        ++nodes;
++
++        if (pos.trap_loss() || MoveList<LEGAL>(pos).size())
++        {
++            Position fresh;
++            StateInfo fst;
++            fresh.set(pos.fen(), false, &fst, pos.this_thread());
++
++            bool ok =    fresh.key()          == pos.key()
++                      && fresh.pawn_key()     == pos.pawn_key()
++                      && fresh.material_key() == pos.material_key()
++                      && fresh.non_pawn_material(WHITE) == pos.non_pawn_material(WHITE)
++                      && fresh.non_pawn_material(BLACK) == pos.non_pawn_material(BLACK)
++                      && fresh.psq_score()    == pos.psq_score()
++                      && fresh.checkers()     == pos.checkers()
++                      && fresh.ep_square()    == pos.ep_square()
++                      && fresh.can_castle(ANY_CASTLING) == pos.can_castle(ANY_CASTLING)
++                      && fresh.trap_dropped() == pos.trap_dropped()
++                      && fresh.trap_loss()    == pos.trap_loss()
++                      && fresh.pieces()       == pos.pieces();
++            // NNUE: the accumulators updated incrementally must give the same value as
++            // the ones computed from scratch (checked on some nodes only, so that
++            // several moves in a row may be pending when the evaluation is requested)
++            if (Eval::useNNUE && !pos.trap_loss() && (depth == 1 || ++counter % 3 == 0))
++            {
++                Value a = Eval::NNUE::evaluate(pos, false, nullptr);
++                Value b = Eval::NNUE::evaluate(fresh, false, nullptr);
++                if (a != b)
++                {
++                    ok = false;
++                    sync_cout << "NNUE MISMATCH " << a << " vs " << b << sync_endl;
++                }
++            }
++
++            if (!ok)
++            {
++                ++errors;
++                sync_cout << "KEYCHECK ERROR after " << UCI::move(m, false) << " fen " << pos.fen() << sync_endl;
++            }
++            if (depth > 1 && !pos.trap_loss())
++                nodes += keycheck(pos, depth - 1, errors);
++        }
++        pos.undo_move(m);
++    }
++    return nodes;
++  }
++
++  void keycheck_cmd(Position& pos, std::istringstream& is) {
++    int depth = 3;
++    is >> depth;
++    uint64_t errors = 0;
++    uint64_t n = keycheck(pos, depth, errors);
++    sync_cout << "keycheck nodes " << n << " errors " << errors << sync_endl;
++  }
++
++} // namespace
++
++namespace {
++
++  // Trap Door Chess helper for GUIs / the web page: one line with everything needed to draw
++  // the board and to play: fen, legal moves, ply, whether the ring dropped, kings that fell, check.
++  void print_state(const Position& pos) {
++
++    std::string legal;
++    for (const auto& m : MoveList<LEGAL>(pos))
++        legal += " " + UCI::move(m, pos.is_chess960());
++
++    sync_cout << "state fen " << pos.fen()
++              << " | ply " << pos.game_ply()
++              << " | dropped " << int(pos.trap_dropped())
++              << " | fell " << pos.trap_loss()
++              << " | check " << int(bool(pos.checkers()))
++              << " | legal" << legal << sync_endl;
++  }
++
++  // Executes one UCI command line and returns its first token.
++  std::string run_command(Position& pos, StateListPtr& states, const std::string& cmd) {
++
++    std::string token;
++    istringstream is(cmd);
++
++    is >> skipws >> token;
++
++    if (    token == "quit"
++        ||  token == "stop")
++        Threads.stop = true;
++
++    // The GUI sends 'ponderhit' to tell that the user has played the expected move.
++    // So, 'ponderhit' is sent if pondering was done on the same move that the user
++    // has played. The search should continue, but should also switch from pondering
++    // to the normal search.
++    else if (token == "ponderhit")
++        Threads.main()->ponder = false; // Switch to the normal search
++
++    else if (token == "uci")
++        sync_cout << "id name " << engine_info(true)
++                  << "\n"       << Options
++                  << "\nuciok"  << sync_endl;
++
++    else if (token == "setoption")  setoption(is);
++    else if (token == "go")         go(pos, is, states);
++    else if (token == "position")   position(pos, is, states);
++    else if (token == "ucinewgame") Search::clear();
++    else if (token == "isready")    sync_cout << "readyok" << sync_endl;
++
++    // Add custom non-UCI commands, mainly for debugging purposes.
++    // These commands must not be used during a search!
++    else if (token == "state")    print_state(pos);
++    else if (token == "flip")     pos.flip();
++    else if (token == "keycheck") keycheck_cmd(pos, is);
++    else if (token == "bench")    bench(pos, is, states);
++    else if (token == "d")        sync_cout << pos << sync_endl;
++    else if (token == "eval")     trace_eval(pos);
++    else if (token == "compiler") sync_cout << compiler_info() << sync_endl;
++    else if (token == "export_net")
++    {
++        std::optional<std::string> filename;
++        std::string f;
++        if (is >> skipws >> f)
++            filename = f;
++        Eval::NNUE::save_eval(filename);
++    }
++    else if (token == "--help" || token == "help" || token == "--license" || token == "license")
++        sync_cout << "\nStockfish is a powerful chess engine for playing and analyzing."
++                     "\nIt is released as free software licensed under the GNU GPLv3 License."
++                     "\nStockfish is normally used with a graphical user interface (GUI) and implements"
++                     "\nthe Universal Chess Interface (UCI) protocol to communicate with a GUI, an API, etc."
++                     "\nFor any further information, visit https://github.com/official-stockfish/Stockfish#readme"
++                     "\nor read the corresponding README.md and Copying.txt files distributed along with this program.\n" << sync_endl;
++    else if (!token.empty() && token[0] != '#')
++        sync_cout << "Unknown command: '" << cmd << "'. Type help for more information." << sync_endl;
++
++    return token;
++  }
++
++} // namespace
++
++
++/// UCI::loop() waits for a command from the stdin, parses it and then calls the appropriate
++/// function. It also intercepts an end-of-file (EOF) indication from the stdin to ensure a
++/// graceful exit if the GUI dies unexpectedly. When called with some command-line arguments,
++/// like running 'bench', the function returns immediately after the command is executed.
++
+ void UCI::loop(int argc, char* argv[]) {
+ 
+   Position pos;
+@@ -247,62 +404,58 @@ void UCI::loop(int argc, char* argv[]) {
+       if (argc == 1 && !getline(cin, cmd)) // Wait for an input or an end-of-file (EOF) indication
+           cmd = "quit";
+ 
+-      istringstream is(cmd);
+-
+-      token.clear(); // Avoid a stale if getline() returns nothing or a blank line
+-      is >> skipws >> token;
+-
+-      if (    token == "quit"
+-          ||  token == "stop")
+-          Threads.stop = true;
+-
+-      // The GUI sends 'ponderhit' to tell that the user has played the expected move.
+-      // So, 'ponderhit' is sent if pondering was done on the same move that the user
+-      // has played. The search should continue, but should also switch from pondering
+-      // to the normal search.
+-      else if (token == "ponderhit")
+-          Threads.main()->ponder = false; // Switch to the normal search
+-
+-      else if (token == "uci")
+-          sync_cout << "id name " << engine_info(true)
+-                    << "\n"       << Options
+-                    << "\nuciok"  << sync_endl;
+-
+-      else if (token == "setoption")  setoption(is);
+-      else if (token == "go")         go(pos, is, states);
+-      else if (token == "position")   position(pos, is, states);
+-      else if (token == "ucinewgame") Search::clear();
+-      else if (token == "isready")    sync_cout << "readyok" << sync_endl;
+-
+-      // Add custom non-UCI commands, mainly for debugging purposes.
+-      // These commands must not be used during a search!
+-      else if (token == "flip")     pos.flip();
+-      else if (token == "bench")    bench(pos, is, states);
+-      else if (token == "d")        sync_cout << pos << sync_endl;
+-      else if (token == "eval")     trace_eval(pos);
+-      else if (token == "compiler") sync_cout << compiler_info() << sync_endl;
+-      else if (token == "export_net")
+-      {
+-          std::optional<std::string> filename;
+-          std::string f;
+-          if (is >> skipws >> f)
+-              filename = f;
+-          Eval::NNUE::save_eval(filename);
+-      }
+-      else if (token == "--help" || token == "help" || token == "--license" || token == "license")
+-          sync_cout << "\nStockfish is a powerful chess engine for playing and analyzing."
+-                       "\nIt is released as free software licensed under the GNU GPLv3 License."
+-                       "\nStockfish is normally used with a graphical user interface (GUI) and implements"
+-                       "\nthe Universal Chess Interface (UCI) protocol to communicate with a GUI, an API, etc."
+-                       "\nFor any further information, visit https://github.com/official-stockfish/Stockfish#readme"
+-                       "\nor read the corresponding README.md and Copying.txt files distributed along with this program.\n" << sync_endl;
+-      else if (!token.empty() && token[0] != '#')
+-          sync_cout << "Unknown command: '" << cmd << "'. Type help for more information." << sync_endl;
++      token = run_command(pos, states, cmd);
+ 
+   } while (token != "quit" && argc == 1); // The command-line arguments are one-shot
+ }
+ 
+ 
++#ifdef __EMSCRIPTEN__
++// WebAssembly build: there is no blocking stdin. The web page queues command lines with
++// uci_command() (which never blocks), and UCI::wasm_loop() - running in the engine's own
++// thread - executes them one by one, exactly like the stdin loop does.
++#include <emscripten.h>
++#include <condition_variable>
++#include <mutex>
++
++namespace {
++  std::mutex              cmdMutex;
++  std::condition_variable cmdCv;
++  std::deque<std::string> cmdQueue;
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE void uci_command(const char* line) {
++  {
++      std::lock_guard<std::mutex> lk(cmdMutex);
++      cmdQueue.emplace_back(line ? line : "");
++  }
++  cmdCv.notify_one();
++}
++
++void UCI::wasm_loop() {
++
++  Position pos;
++  StateListPtr states(new std::deque<StateInfo>(1));
++  pos.set(StartFEN, false, &states->back(), Threads.main());
++
++  sync_cout << "info string trapdoor ready" << sync_endl;
++
++  for (;;)
++  {
++      std::string cmd;
++      {
++          std::unique_lock<std::mutex> lk(cmdMutex);
++          cmdCv.wait(lk, [] { return !cmdQueue.empty(); });
++          cmd = cmdQueue.front();
++          cmdQueue.pop_front();
++      }
++      if (run_command(pos, states, cmd) == "quit")
++          break;
++  }
++}
++#endif
++
++
+ /// UCI::value() converts a Value to a string by adhering to the UCI protocol specification:
+ ///
+ /// cp <x>    The score from the engine's point of view in centipawns.
+diff --git a/src/uci.h b/src/uci.h
+index 8f1be00..069bc95 100644
+--- a/src/uci.h
++++ b/src/uci.h
+@@ -76,6 +76,7 @@ private:
+ 
+ void init(OptionsMap&);
+ void loop(int argc, char* argv[]);
++void wasm_loop(); // WebAssembly build only
+ std::string value(Value v);
+ std::string square(Square s);
+ std::string move(Move m, bool chess960);
+diff --git a/src/ucioption.cpp b/src/ucioption.cpp
+index f6342e5..df24999 100644
+--- a/src/ucioption.cpp
++++ b/src/ucioption.cpp
+@@ -71,6 +71,8 @@ void init(OptionsMap& o) {
+   o["Slow Mover"]            << Option(100, 10, 1000);
+   o["nodestime"]             << Option(0, 0, 10000);
+   o["UCI_Chess960"]          << Option(false);
++  // Trap Door Chess: result when both kings are on the ring at the drop (0 = draw, 1 = White loses, 2 = Black loses)
++  o["TrapDoorBothKings"]     << Option(0, 0, 2);
+   o["UCI_AnalyseMode"]       << Option(false);
+   o["UCI_LimitStrength"]     << Option(false);
+   o["UCI_Elo"]               << Option(1320, 1320, 3190);
