@@ -477,19 +477,24 @@ function setLoading(msg, frac) {
 async function loadNet() {
   const r = await fetch(NET_FILE);
   if (!r.ok) throw new Error('Không tải được file mạng NNUE (' + r.status + ')');
-  const total = +r.headers.get('content-length') || NET_SIZE_GUESS;
+  // Content-Length may be the compressed size (servers gzip), so it must not be used to size the
+  // buffer: the chunks are collected as they come and joined at the end. The known size of the
+  // network is only used for the progress bar.
   const reader = r.body.getReader();
-  const buf = new Uint8Array(total + 1024);
+  const chunks = [];
   let got = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (got + value.length > buf.length) throw new Error('File mạng lớn hơn dự kiến');
-    buf.set(value, got);
+    chunks.push(value);
     got += value.length;
-    setLoading('Đang tải mạng đánh giá (' + Math.round(got / 1048576) + ' MB)…', Math.min(1, got / total));
+    setLoading('Đang tải mạng đánh giá (' + Math.round(got / 1048576) + ' MB)…', Math.min(1, got / NET_SIZE_GUESS));
   }
-  return buf.subarray(0, got);
+  const out = new Uint8Array(got);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.length; }
+  if (got < 1000000) throw new Error('File mạng tải về quá nhỏ (' + got + ' byte)');
+  return out;
 }
 
 async function boot() {
