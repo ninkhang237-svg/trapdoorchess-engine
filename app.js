@@ -65,7 +65,9 @@ const Engine = {
 /* ------------------------------------------------------------------ game state */
 const G = {
   base: 'startpos',   // 'startpos' or a FEN
-  moves: [],          // UCI moves since base
+  moves: [],          // UCI moves since base (the ones shown on the board)
+  future: [],         // moves after the position being viewed (analysis: stepped back)
+  endSuffix: '',      // + or # of the very last move of the whole line, remembered while stepping back
   st: null,           // last parsed engine state
   board: null,        // 8x8, board[rank][file] = piece char or ''
   prevBoard: null,
@@ -227,13 +229,13 @@ function basePly() {
 }
 
 // SAN for every move played so far (G.moves), replayed from the starting position.
-function historySan() {
+function historySan(moves) {
   const out = [];
   try {
     let b = parseBoard(G.base === 'startpos' ? START_FEN : G.base);
     let ply = basePly();
-    for (let i = 0; i < G.moves.length; i++) {
-      const m = G.moves[i];
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
       const p = b[+m[1] - 1][FILES.indexOf(m[0])];
       if (!p) { out.push(m); continue; }
       let s = sanBase(b, m);
@@ -246,31 +248,35 @@ function historySan() {
     }
     // the last move: trust the engine about check / mate
     const s = G.st;
-    if (out.length && s && s.ply === basePly() + G.moves.length) {
+    if (out.length && G.future.length) {
+      out[out.length - 1] = out[out.length - 1].replace(/[+#]$/, '') + G.endSuffix;
+    } else if (out.length && s && s.ply === basePly() + G.moves.length) {
       let last = out[out.length - 1].replace(/[+#]$/, '');
       if (gameOver() && s.check && !s.fell) last += '#';
       else if (s.check) last += '+';
       out[out.length - 1] = last;
     }
   } catch (e) {
-    return G.moves.slice();
+    return moves.slice();
   }
   return out;
 }
 
 function movesHtml() {
-  const san = historySan();
+  const full = G.moves.concat(G.future);
+  const san = historySan(full);
   const ply0 = basePly();
+  const cell = (txt, n) => '<span class="m' + (n === G.moves.length ? ' cur' : '') + '" data-n="' + n + '">' + txt + '</span>';
   const items = [];
   let cur = null;
   for (let i = 0; i < san.length; i++) {
     const pl = ply0 + i, no = Math.floor(pl / 2) + 1;
-    if (pl % 2 === 0) { cur = { no, w: san[i], b: null }; items.push(cur); }
-    else if (cur && cur.no === no) cur.b = san[i];
-    else { cur = { no, w: null, b: san[i] }; items.push(cur); }
+    if (pl % 2 === 0) { cur = { no, w: san[i], nw: i + 1, b: null, nb: 0 }; items.push(cur); }
+    else if (cur && cur.no === no) { cur.b = san[i]; cur.nb = i + 1; }
+    else { cur = { no, w: null, nw: 0, b: san[i], nb: i + 1 }; items.push(cur); }
   }
-  return items.map((x) => (x.w === null ? '<b>' + x.no + '...</b> ' + x.b
-    : '<b>' + x.no + '.</b> ' + x.w + (x.b ? ' ' + x.b : '')));
+  return items.map((x) => (x.w === null ? '<b>' + x.no + '...</b> ' + cell(x.b, x.nb)
+    : '<b>' + x.no + '.</b> ' + cell(x.w, x.nw) + (x.b ? ' ' + cell(x.b, x.nb) : '')));
 }
 
 // A line of engine moves (UCI) from the current position, shown in standard notation.
@@ -513,7 +519,17 @@ function render() {
   mv.textContent = '';
   const addMove = (html) => { const sp = document.createElement('span'); sp.className = 'mv'; sp.innerHTML = html; mv.appendChild(sp); mv.appendChild(document.createTextNode(' ')); };
   for (const h of movesHtml()) addMove(h);
-  mv.scrollTop = mv.scrollHeight;
+  mv.classList.toggle('nav', G.mode === 'analyze');
+  const curEl = mv.querySelector('.cur');
+  if (curEl) {
+    const r = curEl.getBoundingClientRect(), pr = mv.getBoundingClientRect();
+    if (r.bottom > pr.bottom) mv.scrollTop += r.bottom - pr.bottom + 4;
+    else if (r.top < pr.top) mv.scrollTop -= pr.top - r.top + 4;
+  } else mv.scrollTop = 0;
+  $('#navbar').hidden = G.mode !== 'analyze';
+  const atStart = G.moves.length === 0, atEnd = G.future.length === 0;
+  $('#navFirst').disabled = atStart; $('#navPrev').disabled = atStart;
+  $('#navNext').disabled = atEnd; $('#navLast').disabled = atEnd;
 
   renderEval();
   renderArrow();
@@ -697,6 +713,7 @@ function startAnalysis(my) {
 
 /* ------------------------------------------------------------------ user actions */
 function commit(move) {
+  G.future = []; G.endSuffix = '';
   G.moves.push(move);
   G.moveMade = true;
   refresh();
@@ -741,7 +758,7 @@ async function newGame(fen) {
   G.token++;
   await Engine.stop();
   G.base = fen || 'startpos';
-  G.moves = [];
+  G.moves = []; G.future = []; G.endSuffix = '';
   G.evalWhite = null;
   G.human = $('#side').value;
   G.flipped = G.mode === 'play' ? G.human === 'b' : G.flipped;
@@ -751,8 +768,28 @@ async function newGame(fen) {
   refresh();
 }
 
+// Analysis: step through the game without losing the moves that come after.
+function goTo(n) {
+  const total = G.moves.length + G.future.length;
+  n = Math.max(0, Math.min(total, n));
+  if (n === G.moves.length || G.mode !== 'analyze') return;
+  const s = G.st;
+  if (!G.future.length && s && s.ply === basePly() + G.moves.length) {
+    G.endSuffix = gameOver() && s.check && !s.fell ? '#' : (s.check ? '+' : '');
+  }
+  const all = G.moves.concat(G.future);
+  const forwardOne = n === G.moves.length + 1;
+  G.moves = all.slice(0, n);
+  G.future = all.slice(n);
+  if (!G.future.length) G.endSuffix = '';
+  G.moveMade = forwardOne;
+  G.evalWhite = null;
+  refresh();
+}
+
 function undo() {
   if (!G.moves.length) return;
+  G.future = []; G.endSuffix = '';
   const humanJustMoved = G.mode === 'play' && G.thinking;
   G.moves.pop();
   if (G.mode === 'play' && !humanJustMoved && G.moves.length) G.moves.pop();
@@ -762,6 +799,7 @@ function undo() {
 
 function setMode(mode) {
   G.mode = mode;
+  if (mode === 'play' && G.future.length) { G.moves = G.moves.concat(G.future); G.future = []; G.endSuffix = ''; }
   $('#tabPlay').classList.toggle('on', mode === 'play');
   $('#tabAnalyze').classList.toggle('on', mode === 'analyze');
   $('#playPanel').hidden = mode !== 'play';
@@ -779,6 +817,24 @@ function bindUI() {
   $('#soundBtn').onclick = () => { Sound.init(); Sound.setOn(!Sound.on); if (Sound.on) Sound.play('move'); };
   document.addEventListener('pointerdown', () => Sound.init(), { once: true });
   Sound.load();
+  $('#navFirst').onclick = () => goTo(0);
+  $('#navPrev').onclick = () => goTo(G.moves.length - 1);
+  $('#navNext').onclick = () => goTo(G.moves.length + 1);
+  $('#navLast').onclick = () => goTo(G.moves.length + G.future.length);
+  $('#moves').addEventListener('click', (e) => {
+    const el = e.target.closest('.m');
+    if (el && G.mode === 'analyze') goTo(+el.dataset.n);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (G.mode !== 'analyze' || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const total = G.moves.length + G.future.length;
+    if (e.key === 'ArrowLeft') goTo(G.moves.length - 1);
+    else if (e.key === 'ArrowRight') goTo(G.moves.length + 1);
+    else if (e.key === 'Home') goTo(0);
+    else if (e.key === 'End') goTo(total);
+    else return;
+    e.preventDefault();
+  });
   $('#tabPlay').onclick = () => setMode('play');
   $('#tabAnalyze').onclick = () => setMode('analyze');
   $('#side').onchange = () => newGame();

@@ -81,6 +81,14 @@ button.on { background: var(--accent); color: #fff; border-color: var(--accent);
   border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #lines .ev { display: inline-block; min-width: 3.6em; font-weight: 700; }
 #moves .mv { display: inline-block; margin: 0 1.1em 2px 0; white-space: nowrap; }
+#moves .m { padding: 0 3px; border-radius: 4px; }
+#moves.nav .m { cursor: pointer; }
+#moves.nav .m:hover { background: var(--line); }
+#moves .m.cur { background: var(--accent); color: #fff; }
+#navbar { display: flex; gap: 8px; margin-top: 10px; }
+#navbar[hidden] { display: none; }
+#navbar button { flex: 1; display: flex; justify-content: center; align-items: center; padding: 8px 0; }
+#navbar svg { width: 22px; height: 22px; fill: currentColor; }
 #moves .mv b { font-weight: 600; color: var(--ink); }
 #moves { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; color: var(--muted);
   max-height: 120px; overflow: auto; overflow-wrap: anywhere; }
@@ -126,6 +134,12 @@ footer a { color: var(--accent); }
         <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
         <div id="promo"><div class="box" id="promobox"></div></div>
       </div>
+    </div>
+    <div id="navbar" hidden>
+      <button id="navFirst" title="Về đầu ván (phím Home)" aria-label="Về đầu ván"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="3" height="14" rx="1"/><path d="M20 5 9 12l11 7z"/></svg></button>
+      <button id="navPrev" title="Lùi một nước (phím ←)" aria-label="Lùi một nước"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button id="navNext" title="Tiến một nước (phím →)" aria-label="Tiến một nước"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button id="navLast" title="Đến cuối ván (phím End)" aria-label="Đến cuối ván"><svg viewBox="0 0 24 24"><path d="M4 5l11 7-11 7z"/><rect x="17" y="5" width="3" height="14" rx="1"/></svg></button>
     </div>
     <div id="status">Đang tải engine…</div>
     <div id="countdown"></div>
